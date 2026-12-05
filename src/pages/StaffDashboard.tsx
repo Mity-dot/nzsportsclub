@@ -183,14 +183,17 @@ export default function StaffDashboard() {
     const { data } = await supabase
       .from('workouts')
       .select('*')
-      .lt('workout_date', today)
+      .lte('workout_date', today)
       .order('workout_date', { ascending: false })
       .order('start_time', { ascending: false })
-      .limit(100);
+      .limit(1000);
 
     if (!data) return;
 
-    const past = data as Workout[];
+    const nowTime = format(new Date(), 'HH:mm:ss');
+    const past = (data as Workout[]).filter(
+      w => w.workout_date < today || w.end_time <= nowTime
+    );
     setPastWorkouts(past);
 
     if (past.length === 0) {
