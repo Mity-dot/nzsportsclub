@@ -73,6 +73,13 @@ interface Reservation {
   profiles?: Profile;
 }
 
+interface PresenceSummary {
+  present: number;
+  absent: number;
+  notMarked: number;
+  booked: number;
+}
+
 interface PendingApproval {
   id: string;
   user_id: string;
@@ -116,6 +123,8 @@ export default function StaffDashboard() {
   const [selectedWorkout, setSelectedWorkout] = useState<Workout | null>(null);
   const [workoutReservations, setWorkoutReservations] = useState<Reservation[]>([]);
   const [workoutAttendance, setWorkoutAttendance] = useState<Record<string, boolean>>({});
+  const [pastWorkouts, setPastWorkouts] = useState<Workout[]>([]);
+  const [pastPresence, setPastPresence] = useState<Record<string, PresenceSummary>>({});
   const [uploadingCardImage, setUploadingCardImage] = useState(false);
   const [manageMembersWorkout, setManageMembersWorkout] = useState<Workout | null>(null);
   const [manageMembersReservations, setManageMembersReservations] = useState<Reservation[]>([]);
@@ -150,6 +159,7 @@ export default function StaffDashboard() {
 
   useEffect(() => {
     fetchWorkouts();
+    fetchPastWorkouts();
     fetchMembers();
     fetchRemovedUsers();
     if (isAdmin) {
@@ -166,6 +176,64 @@ export default function StaffDashboard() {
       .order('start_time');
     
     if (data) setWorkouts(data as Workout[]);
+  };
+
+  const fetchPastWorkouts = async () => {
+    const today = format(new Date(), 'yyyy-MM-dd');
+    const { data } = await supabase
+      .from('workouts')
+      .select('*')
+      .lt('workout_date', today)
+      .order('workout_date', { ascending: false })
+      .order('start_time', { ascending: false })
+      .limit(100);
+
+    if (!data) return;
+
+    const past = data as Workout[];
+    setPastWorkouts(past);
+
+    if (past.length === 0) {
+      setPastPresence({});
+      return;
+    }
+
+    const workoutIds = past.map(w => w.id);
+    const [{ data: attendanceRows }, { data: reservationRows }] = await Promise.all([
+      supabase
+        .from('attendance')
+        .select('workout_id, user_id, attended')
+        .in('workout_id', workoutIds),
+      supabase
+        .from('reservations')
+        .select('workout_id, user_id')
+        .eq('is_active', true)
+        .in('workout_id', workoutIds),
+    ]);
+
+    const summary: Record<string, PresenceSummary> = {};
+    past.forEach(w => {
+      summary[w.id] = { present: 0, absent: 0, notMarked: 0, booked: 0 };
+    });
+
+    (reservationRows || []).forEach(r => {
+      const s = summary[r.workout_id];
+      if (s) s.booked += 1;
+    });
+
+    (attendanceRows || []).forEach(a => {
+      const s = summary[a.workout_id];
+      if (!s) return;
+      if (a.attended === true) s.present += 1;
+      else if (a.attended === false) s.absent += 1;
+    });
+
+    Object.keys(summary).forEach(id => {
+      const s = summary[id];
+      s.notMarked = Math.max(0, s.booked - s.present - s.absent);
+    });
+
+    setPastPresence(summary);
   };
 
   const fetchMembers = async () => {
@@ -285,13 +353,35 @@ export default function StaffDashboard() {
       .from('attendance')
       .select('*')
       .eq('workout_id', workoutId);
-    
+
+    const attendanceMap: Record<string, boolean> = {};
     if (attendance) {
-      const attendanceMap: Record<string, boolean> = {};
       attendance.forEach(a => {
         attendanceMap[a.user_id] = a.attended ?? false;
       });
-      setWorkoutAttendance(attendanceMap);
+    }
+    setWorkoutAttendance(attendanceMap);
+
+    // People who were marked present/absent but no longer hold an active reservation
+    // (e.g. cancelled after the session) still belong on a past workout's presence list.
+    const bookedIds = new Set((reservations || []).map(r => r.user_id));
+    const extraMarks = (attendance || []).filter(a => !bookedIds.has(a.user_id));
+    if (extraMarks.length > 0) {
+      const { data: extraProfiles } = await supabase
+        .from('profiles')
+        .select('id, user_id, full_name, email, member_type, card_image_url, auto_reserve_enabled, preferred_workout_type')
+        .in('user_id', extraMarks.map(a => a.user_id));
+
+      setWorkoutReservations(prev => [
+        ...prev,
+        ...extraMarks.map(a => ({
+          id: a.id,
+          workout_id: workoutId,
+          user_id: a.user_id,
+          reserved_at: a.marked_at,
+          profiles: extraProfiles?.find(p => p.user_id === a.user_id),
+        })),
+      ]);
     }
   };
 
@@ -889,6 +979,22 @@ export default function StaffDashboard() {
     }
   };
 
+  const attendanceCounts = () => {
+    let present = 0;
+    let absent = 0;
+    let notMarked = 0;
+    workoutReservations.forEach(r => {
+      const value = workoutAttendance[r.user_id];
+      if (value === true) present += 1;
+      else if (value === false) absent += 1;
+      else notMarked += 1;
+    });
+    return { present, absent, notMarked };
+  };
+
+  const isPastWorkout = (workout: Workout | null) =>
+    !!workout && workout.workout_date < format(new Date(), 'yyyy-MM-dd');
+
   const getMemberStatus = (member: MemberWithRole) => {
     // Staff/admin roles must be approved to be treated as staff.
     const isStaffMember = member.roles.some(
@@ -977,8 +1083,17 @@ export default function StaffDashboard() {
         </h1>
 
         <Tabs defaultValue="workouts" className="space-y-6">
-          <TabsList className="grid w-full grid-cols-4 sm:w-auto sm:inline-grid">
+          <TabsList className="grid w-full grid-cols-5 sm:w-auto sm:inline-grid">
             <TabsTrigger value="workouts">{t('workouts')}</TabsTrigger>
+            <TabsTrigger value="past">
+              <Calendar className="h-4 w-4 mr-1" />
+              {t('pastWorkouts')}
+              {pastWorkouts.length > 0 && (
+                <Badge variant="secondary" className="ml-2 text-xs">
+                  {pastWorkouts.length}
+                </Badge>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="members">{t('manageMembers')}</TabsTrigger>
             <TabsTrigger value="removed">
               <UserX className="h-4 w-4 mr-1" />
@@ -1220,6 +1335,75 @@ export default function StaffDashboard() {
             </div>
           </TabsContent>
 
+          {/* Past Workouts Tab */}
+          <TabsContent value="past" className="space-y-4">
+            <h2 className="font-display text-xl font-medium">{t('pastWorkouts')}</h2>
+            {pastWorkouts.length === 0 ? (
+              <p className="text-center text-muted-foreground py-8">{t('noPastWorkouts')}</p>
+            ) : (
+              <div className="grid gap-4">
+                {pastWorkouts.map((workout) => {
+                  const presence = pastPresence[workout.id];
+                  return (
+                    <Card key={workout.id} className="border-border/50">
+                      <CardContent className="p-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                          <div className="space-y-1">
+                            <h3 className="font-display text-lg font-semibold">
+                              {workout.title}
+                            </h3>
+                            <div className="flex items-center gap-3 text-sm text-muted-foreground">
+                              <span className="flex items-center gap-1">
+                                <Calendar className="h-4 w-4" />
+                                {format(parseISO(workout.workout_date), 'MMM d, yyyy')}
+                              </span>
+                              <span className="flex items-center gap-1">
+                                <Clock className="h-4 w-4" />
+                                {workout.start_time.slice(0, 5)} - {workout.end_time.slice(0, 5)}
+                              </span>
+                              <span className="flex items-center gap-1">
+                                <Users className="h-4 w-4" />
+                                {presence ? presence.booked : 0} {t('bookingsMade').toLowerCase()}
+                              </span>
+                            </div>
+                            {presence && (
+                              <div className="flex items-center gap-2 flex-wrap pt-1">
+                                <Badge variant="outline" className="text-xs border-primary/40 text-primary">
+                                  <CheckCircle className="h-3 w-3 mr-1" />
+                                  {t('presentCount')}: {presence.present}
+                                </Badge>
+                                <Badge variant="outline" className="text-xs">
+                                  <XCircle className="h-3 w-3 mr-1" />
+                                  {t('absentCount')}: {presence.absent}
+                                </Badge>
+                                <Badge variant="secondary" className="text-xs">
+                                  {t('notMarked')}: {presence.notMarked}
+                                </Badge>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex gap-2">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setSelectedWorkout(workout);
+                                fetchWorkoutReservations(workout.id);
+                              }}
+                            >
+                              <UserCheck className="h-4 w-4 mr-1" />
+                              {t('workoutPresence')}
+                            </Button>
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+          </TabsContent>
+
           {/* Members Tab */}
           <TabsContent value="members" className="space-y-4">
             <h2 className="font-display text-xl font-medium">{t('manageMembers')}</h2>
@@ -1434,7 +1618,7 @@ export default function StaffDashboard() {
           <DialogContent className="max-w-lg">
             <DialogHeader>
               <DialogTitle className="font-display">
-                {t('markAttendance')} - {selectedWorkout?.title}
+                {isPastWorkout(selectedWorkout) ? t('workoutPresence') : t('markAttendance')} - {selectedWorkout?.title}
               </DialogTitle>
             </DialogHeader>
             <div className="py-2 text-sm text-muted-foreground flex items-center justify-between">
@@ -1447,6 +1631,22 @@ export default function StaffDashboard() {
                 </span>
               )}
             </div>
+
+            {isPastWorkout(selectedWorkout) && (
+              <div className="flex items-center gap-2 flex-wrap pb-2">
+                <Badge variant="outline" className="text-xs border-primary/40 text-primary">
+                  <CheckCircle className="h-3 w-3 mr-1" />
+                  {t('presentCount')}: {attendanceCounts().present}
+                </Badge>
+                <Badge variant="outline" className="text-xs">
+                  <XCircle className="h-3 w-3 mr-1" />
+                  {t('absentCount')}: {attendanceCounts().absent}
+                </Badge>
+                <Badge variant="secondary" className="text-xs">
+                  {t('notMarked')}: {attendanceCounts().notMarked}
+                </Badge>
+              </div>
+            )}
 
             {workoutReservations.length === 0 ? (
               <p className="text-center text-muted-foreground py-4">No reservations</p>

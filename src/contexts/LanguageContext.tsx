@@ -89,6 +89,12 @@ const translations: Translations = {
   attended: { en: 'Attended', bg: 'Присъствал' },
   absent: { en: 'Absent', bg: 'Отсъствал' },
   regularAttendee: { en: 'Regular', bg: 'Редовен' },
+  pastWorkouts: { en: 'Past Workouts', bg: 'Минали тренировки' },
+  noPastWorkouts: { en: 'No past workouts yet', bg: 'Все още няма минали тренировки' },
+  workoutPresence: { en: 'Workout Presence', bg: 'Присъствие на тренировка' },
+  presentCount: { en: 'Present', bg: 'Присъстващи' },
+  absentCount: { en: 'Absent', bg: 'Отсъстващи' },
+  notMarked: { en: 'Not marked', bg: 'Неотбелязани' },
   
   // Staff
   staffDashboard: { en: 'Staff Dashboard', bg: 'Табло за персонал' },
